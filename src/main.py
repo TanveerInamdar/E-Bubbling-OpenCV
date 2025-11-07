@@ -15,7 +15,9 @@ def main():
     ap.add_argument("--save_annot", type=int, default=1, help="Save annotated video (0 or 1)")
     ap.add_argument("--dist_gate", type=float, default=50.0, help="Maximum distance for track matching (pixels)")
     ap.add_argument("--iou_gate", type=float, default=0.15, help="Minimum IoU for merge/split detection")
+    ap.add_argument("--use_kalman", type=int, default=1, help="Use Kalman filtering for motion prediction (0 or 1)")
     ap.add_argument("--min_area", type=int, default=20, help="Minimum area for a segment to be considered a bubble")
+    ap.add_argument("--min_circularity", type=float, default=0.3, help="Minimum circularity (0-1) to filter non-bubble shapes. 1.0=perfect circle")
     ap.add_argument("--show_progress", type=int, default=1, help="Show progress updates (0 or 1)")
     ap.add_argument("--skip_frames", type=int, default=1, help="Process every Nth frame (1=all, 2=every other, etc.)")
     ap.add_argument("--scale", type=float, default=1.0, help="Downscale factor (0.5 = half size, 1.0 = original)")
@@ -77,7 +79,7 @@ def main():
     csvw = csv.writer(csv_file)
     csvw.writerow(["frame", "num_segments", "unique_bubbles", "events"])
 
-    tracker = Tracker(dist_gate=args.dist_gate, iou_gate=args.iou_gate)
+    tracker = Tracker(dist_gate=args.dist_gate, iou_gate=args.iou_gate, use_kalman=bool(args.use_kalman))
 
     fidx = 0
     print("Processing frames...")
@@ -104,7 +106,7 @@ def main():
                 progress = (processed_fidx + 1) / effective_frames * 100
                 print(f"  Frame {fidx + 1} (processed {processed_fidx + 1}/{effective_frames}) ({progress:.1f}%)", end="\r")
 
-            seg = segment_frame(frame, invert=bool(args.invert), min_area=args.min_area)
+            seg = segment_frame(frame, invert=bool(args.invert), min_area=args.min_area, min_circularity=args.min_circularity)
             unique_count, events = tracker.update(seg, processed_fidx)
 
             # Video annotation code commented out for speed

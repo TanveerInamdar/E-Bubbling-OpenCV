@@ -1,6 +1,7 @@
-from dataclasses import dataclass
-from typing import Dict, List, Tuple, Set
+from dataclasses import dataclass, field
+from typing import Dict, List, Tuple, Set, Optional
 import numpy as np
+import cv2
 from scipy.optimize import linear_sum_assignment
 from .utils import iou_from_masks, centroid_distance
 
@@ -45,13 +46,15 @@ class Track:
     area: float
     last_seen: int
     alive: bool = True
+    kalman: Optional[cv2.KalmanFilter] = field(default=None, init=False)
 
 class Tracker:
-    def __init__(self, max_age=5, dist_gate=50.0, iou_gate=0.15, area_ratio=(0.5, 2.0)):
+    def __init__(self, max_age=5, dist_gate=50.0, iou_gate=0.15, area_ratio=(0.5, 2.0), use_kalman=True):
         self.max_age = max_age
         self.dist_gate = dist_gate
         self.iou_gate = iou_gate
         self.area_ratio = area_ratio
+        self.use_kalman = use_kalman
 
         self.tracks: Dict[int, Track] = {}
         self.next_tid: int = 0
@@ -62,12 +65,50 @@ class Tracker:
         self.prev_masks: List[np.ndarray] = []
         self.prev_tids: List[int] = []
 
+    def _create_kalman_filter(self, initial_centroid: Tuple[float, float]) -> cv2.KalmanFilter:
+        """Create and initialize a Kalman filter for tracking bubble position and velocity."""
+        kf = cv2.KalmanFilter(4, 2)  # 4 state vars (x, y, vx, vy), 2 measurements (x, y)
+        
+        # State transition matrix (constant velocity model)
+        kf.transitionMatrix = np.array([
+            [1, 0, 1, 0],  # x' = x + vx
+            [0, 1, 0, 1],  # y' = y + vy
+            [0, 0, 1, 0],  # vx' = vx
+            [0, 0, 0, 1]   # vy' = vy
+        ], dtype=np.float32)
+        
+        # Measurement matrix (we only observe position)
+        kf.measurementMatrix = np.array([
+            [1, 0, 0, 0],  # measure x
+            [0, 1, 0, 0]   # measure y
+        ], dtype=np.float32)
+        
+        # Process noise covariance (how much we trust the model)
+        kf.processNoiseCov = 0.03 * np.eye(4, dtype=np.float32)
+        
+        # Measurement noise covariance (how much we trust measurements)
+        kf.measurementNoiseCov = 0.3 * np.eye(2, dtype=np.float32)
+        
+        # Error covariance (initial uncertainty)
+        kf.errorCovPost = 0.1 * np.eye(4, dtype=np.float32)
+        
+        # Initialize state
+        kf.statePre = np.array([initial_centroid[0], initial_centroid[1], 0.0, 0.0], dtype=np.float32)
+        kf.statePost = np.array([initial_centroid[0], initial_centroid[1], 0.0, 0.0], dtype=np.float32)
+        
+        return kf
+    
     def _new_track(self, centroid, area, frame_idx) -> int:
         tid = self.next_tid
         self.next_tid += 1
         self.dsu.add(tid)
         rep = self.dsu.find(tid)
         t = Track(track_id=tid, cluster_id=rep, centroid=tuple(centroid), area=float(area), last_seen=frame_idx, alive=True)
+        
+        # Initialize Kalman filter if enabled
+        if self.use_kalman:
+            t.kalman = self._create_kalman_filter(tuple(centroid))
+        
         self.tracks[tid] = t
         self.cluster_reps.add(rep)
         return tid
@@ -85,16 +126,34 @@ class Tracker:
         # prev index to tid
         prev_idx_to_tid = {i: self.prev_tids[i] for i in range(prevN)}
 
+        # Predict positions using Kalman filters for better matching
+        predicted_centroids = {}
         for i in range(prevN):
             tid = prev_idx_to_tid[i]
             if tid is None or tid == -1 or tid not in self.tracks:
                 continue
             t = self.tracks[tid]
+            if self.use_kalman and t.kalman is not None:
+                # Predict next position using Kalman filter
+                prediction = t.kalman.predict()
+                predicted_centroids[i] = (float(prediction[0]), float(prediction[1]))
+            else:
+                # Fallback to current centroid if Kalman not available
+                predicted_centroids[i] = t.centroid
+
+        for i in range(prevN):
+            tid = prev_idx_to_tid[i]
+            if tid is None or tid == -1 or tid not in self.tracks:
+                continue
+            t = self.tracks[tid]
+            predicted_pos = predicted_centroids.get(i, t.centroid)
+            
             for j in range(currN):
                 area_ratio = seg["areas"][j] / max(t.area, 1e-6)
                 if not (self.area_ratio[0] <= area_ratio <= self.area_ratio[1]):
                     continue
-                if centroid_distance(t.centroid, seg["centroids"][j]) > self.dist_gate:
+                # Use predicted position for distance calculation
+                if centroid_distance(predicted_pos, seg["centroids"][j]) > self.dist_gate:
                     continue
                 # Cache IoU calculation
                 cache_key = (i, j)
@@ -159,10 +218,16 @@ class Tracker:
 
         # Update anchor geometry
         t = self.tracks[anchor_tid]
-        t.centroid = tuple(seg["centroids"][curr_j])
+        new_centroid = tuple(seg["centroids"][curr_j])
+        t.centroid = new_centroid
         t.area = float(seg["areas"][curr_j])
         t.cluster_id = new_rep
         t.alive = True
+        
+        # Update Kalman filter with measurement
+        if self.use_kalman and t.kalman is not None:
+            measurement = np.array([[new_centroid[0]], [new_centroid[1]]], dtype=np.float32)
+            t.kalman.correct(measurement)
 
         # Retire non anchors
         for i in prev_idxs:
@@ -199,10 +264,17 @@ class Tracker:
             if tid is None or tid == -1 or tid not in self.tracks:
                 continue
             t = self.tracks[tid]
-            t.centroid = tuple(seg["centroids"][j])
+            new_centroid = tuple(seg["centroids"][j])
+            t.centroid = new_centroid
             t.area = float(seg["areas"][j])
             t.last_seen = frame_idx
             t.alive = True
+            
+            # Update Kalman filter with measurement
+            if self.use_kalman and t.kalman is not None:
+                measurement = np.array([[new_centroid[0]], [new_centroid[1]]], dtype=np.float32)
+                t.kalman.correct(measurement)
+            
             matched_curr.add(j)
 
         # New tracks for unmatched current segments

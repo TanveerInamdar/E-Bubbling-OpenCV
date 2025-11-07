@@ -1,9 +1,10 @@
 import cv2
 import numpy as np
 
-_K3 = np.ones((3, 3), np.uint8)
+# Use circular/elliptical kernel for better bubble shape preservation
+_K3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 
-def segment_frame(frame_bgr, invert=False, min_area=20):
+def segment_frame(frame_bgr, invert=False, min_area=20, min_circularity=0.3):
     """
     Segment bubbles from a video frame using background subtraction and morphological operations.
     
@@ -11,6 +12,9 @@ def segment_frame(frame_bgr, invert=False, min_area=20):
         frame_bgr: Input frame in BGR format
         invert: If True, invert the binary mask (for dark bubbles on light background)
         min_area: Minimum area in pixels for a segment to be considered a bubble
+        min_circularity: Minimum circularity (0-1) to filter non-bubble shapes. 
+                        1.0 = perfect circle, lower values allow more elongated shapes.
+                        Typical bubbles: 0.3-0.7
     
     Returns a dict:
       masks: list of HxW uint8 binary masks
@@ -73,6 +77,15 @@ def segment_frame(frame_bgr, invert=False, min_area=20):
         
         # Use the largest contour (in case of multiple contours)
         cnt = max(cnts, key=cv2.contourArea)
+        
+        # Shape validation: Calculate circularity to filter non-bubble artifacts
+        # Circularity = 4π * area / perimeter^2
+        # Perfect circle = 1.0, lower values = more elongated/irregular
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter > 0:
+            circularity = (4.0 * np.pi * area) / (perimeter * perimeter)
+            if circularity < min_circularity:
+                continue  # Reject non-circular shapes (likely artifacts)
         
         # Calculate centroid
         M = cv2.moments(cnt)
